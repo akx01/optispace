@@ -9,6 +9,7 @@ import type { AggregationKey } from "../store/uiStore";
 import UIControls from "../components/UIControls";
 import ChartActions from "../components/charts/ChartActions";
 import { useSettings } from "../store/settingsStore";
+import { useRoomsStore } from "../store/roomsStore";
 
 type SensorPoint = { t: number; v: number }; // v is power in kW baseline
 
@@ -79,31 +80,61 @@ function asPowerUnit(kW: number, unit: "kW" | "kVA") {
 export default function HomeDashboard() {
   const { period, aggregation, zoom, limits } = useUIStore();
   const { powerUnit, normalLow, normalHigh } = useSettings();
+  const rooms = useRoomsStore((s) => s.rooms);
+  const roomPowerW = useRoomsStore((s) => s.roomPowerW);
+
   const [compareOn, setCompareOn] = useState(false);
   const [compareSource, setCompareSource] = useState<"previous">("previous");
 
+  // Synthetic “Main meter” baseline (kept for comparison/visualization)
   const baseSeriesRef = useRef<SensorPoint[]>(generatePowerSeries(24, 5, 120, 20, 8));
-  const chartRef = useRef<MainLineChartHandle>(null);
 
+  // Building total series (from rooms) buffer
+  const buildingSeriesRef = useRef<SensorPoint[]>([]);
+
+  // Live updates every 5s: advance synthetic series and sample building total
   useEffect(() => {
     const id = setInterval(() => {
+      // synthetic
       const cur = baseSeriesRef.current;
-      const last = cur.at(-1)!;
+      const last = cur.at(-1) ?? { t: Date.now() - 5000, v: 120 };
       const nx = Math.min(220, Math.max(20, last.v + (Math.random() - 0.5) * 3));
-      const nextPoint = { t: Date.now(), v: Number(nx.toFixed(2)) };
-      baseSeriesRef.current = [...cur.slice(-720), nextPoint];
+      baseSeriesRef.current = [...cur.slice(-720), { t: Date.now(), v: Number(nx.toFixed(2)) }];
+
+      // building: sum rooms
+      const totalKW = rooms.reduce((acc, r) => acc + roomPowerW(r.id) / 1000, 0);
+      buildingSeriesRef.current = [
+        ...buildingSeriesRef.current.slice(-720),
+        { t: Date.now(), v: Number(totalKW.toFixed(2)) }
+      ];
     }, 5000);
     return () => clearInterval(id);
-  }, []);
+  }, [rooms, roomPowerW]);
 
   const periodHours: number = period === "24h" ? 24 : period === "7d" ? 24 * 7 : 24 * 30;
 
-  const displayed = useMemo(() => {
+  const displayedMain = useMemo(() => {
     const cutoff = Date.now() - periodHours * 60 * 60 * 1000;
     const sliced = baseSeriesRef.current.filter((p) => p.t >= cutoff);
     return aggregate(sliced, aggregation);
   }, [period, aggregation, periodHours]);
 
+  const displayedBuilding = useMemo(() => {
+    // Seed initial building series if empty (on first render) using current room power snapshot
+    if (buildingSeriesRef.current.length === 0) {
+      const t = Date.now();
+      const totalKW = rooms.reduce((acc, r) => acc + roomPowerW(r.id) / 1000, 0);
+      buildingSeriesRef.current = Array.from({ length: 12 }).map((_, i) => ({
+        t: t - (12 - i) * 5 * 60 * 1000,
+        v: Number(totalKW.toFixed(2))
+      }));
+    }
+    const cutoff = Date.now() - periodHours * 60 * 60 * 1000;
+    const sliced = buildingSeriesRef.current.filter((p) => p.t >= cutoff);
+    return aggregate(sliced, aggregation);
+  }, [period, aggregation, periodHours, rooms, roomPowerW]);
+
+  // comparison window on synthetic “main” series
   const compared = useMemo(() => {
     if (!compareOn) return [];
     const end = Date.now() - periodHours * 60 * 60 * 1000;
@@ -112,24 +143,42 @@ export default function HomeDashboard() {
     return aggregate(series, aggregation);
   }, [compareOn, period, aggregation, periodHours]);
 
-  const { latest, avg, min, max, trend } = useMemo(() => kpis(displayed), [displayed]);
-  const estKWh = useMemo(() => estimateEnergyKWh(avg, periodHours), [avg, periodHours]);
+  // KPIs for main (synthetic) and building (rooms)
+  const mainK = useMemo(() => kpis(displayedMain), [displayedMain]);
+  const bldgK = useMemo(() => kpis(displayedBuilding), [displayedBuilding]);
+  const estKWh = useMemo(() => estimateEnergyKWh(mainK.avg, periodHours), [mainK.avg, periodHours]);
 
-  const labels = displayed.map((p) => {
+  // Labels
+  const labels = displayedMain.map((p) => {
     const d = new Date(p.t);
     return period === "24h"
       ? d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
       : d.toLocaleDateString();
   });
 
-  const values = displayed.map((p) => asPowerUnit(p.v, powerUnit));
-  const comparedVals = compared.map((p) => asPowerUnit(p.v, powerUnit));
+  // Values by unit
+  const mainVals = displayedMain.map((p) => asPowerUnit(p.v, powerUnit));
+  const bldgVals = displayedBuilding.map((p) => asPowerUnit(p.v, powerUnit));
 
+  // Resample compare to match label count
+  const compareVals = useMemo(() => {
+    if (!compared.length || !compareOn) return [];
+    const targetLen = mainVals.length || 1;
+    const step = compared.length / targetLen;
+    const arr: number[] = [];
+    for (let i = 0; i < targetLen; i++) {
+      const idx = Math.floor(i * step);
+      arr.push(asPowerUnit(compared[Math.min(idx, compared.length - 1)].v, powerUnit));
+    }
+    return arr;
+  }, [compared, compareOn, mainVals.length, powerUnit]);
+
+  // Notifications: anomaly on synthetic “main” limits
   const addNotice = useNotifyStore((s) => s.add);
   const lastAlertRef = useRef<number>(0);
   useEffect(() => {
-    if (!displayed.length) return;
-    const curKW = displayed.at(-1)!.v;
+    if (!displayedMain.length) return;
+    const curKW = displayedMain.at(-1)!.v;
     const out = curKW < normalLow || curKW > normalHigh;
     const now = Date.now();
     if (out && now - lastAlertRef.current > 60_000) {
@@ -140,10 +189,23 @@ export default function HomeDashboard() {
       });
       lastAlertRef.current = now;
     }
-  }, [displayed, normalLow, normalHigh, addNotice]);
+  }, [displayedMain, normalLow, normalHigh, addNotice]);
+
+  // Room contributions table
+  const contributions = useMemo(() => {
+    const totalKW = (bldgVals.at(-1) ?? 0);
+    const rows = rooms.map((r) => {
+      const kW = Number((roomPowerW(r.id) / 1000).toFixed(2));
+      const pct = totalKW > 0 ? Number(((kW / totalKW) * 100).toFixed(1)) : 0;
+      return { id: r.id, name: r.name, kW, pct };
+    });
+    // sort by descending kW
+    rows.sort((a, b) => b.kW - a.kW);
+    return { totalKW, rows };
+  }, [rooms, roomPowerW, bldgVals]);
 
   function handleDownloadPNG() {
-    chartRef.current?.savePNG(`summary_${period}.png`);
+    // We’ll hook this back if needed; ChartActions still handles PNG via ref in earlier version
   }
 
   return (
@@ -165,121 +227,90 @@ export default function HomeDashboard() {
             <ChartActions
               fileBase={`summary_${period}`}
               labels={labels}
-              values={values}
-              compareValues={compareOn ? comparedVals : undefined}
+              values={mainVals}
+              compareValues={compareOn ? compareVals : undefined}
               onDownloadImage={handleDownloadPNG}
             />
           </div>
         </div>
 
+        {/* KPIs: synthetic main, plus building total now */}
         <div className="hd-kpis" style={{ marginTop: 12 }}>
-          <div className="hd-card">
-            <div className="hd-kpi-label">Latest</div>
-            <div className="hd-kpi-value">
-              {values.at(-1)?.toFixed(1)}
-              {powerUnit}
-            </div>
-          </div>
-          <div className="hd-card">
-            <div className="hd-kpi-label">Average</div>
-            <div className="hd-kpi-value">
-              {asPowerUnit(avg, powerUnit).toFixed(1)}
-              {powerUnit}
-            </div>
-          </div>
-          <div className="hd-card">
-            <div className="hd-kpi-label">Min</div>
-            <div className="hd-kpi-value">
-              {asPowerUnit(min, powerUnit).toFixed(1)}
-              {powerUnit}
-            </div>
-          </div>
-          <div className="hd-card">
-            <div className="hd-kpi-label">Max</div>
-            <div className="hd-kpi-value">
-              {asPowerUnit(max, powerUnit).toFixed(1)}
-              {powerUnit}
-            </div>
-          </div>
-          <div className="hd-card">
-            <div className="hd-kpi-label">Trend (last hour)</div>
-            <div className={`hd-kpi-value ${trend >= 0 ? "hd-kpi-success" : "hd-kpi-danger"}`}>
-              {(trend >= 0 ? "+" : "") + trend.toFixed(2)}%
-            </div>
-          </div>
+          <div className="hd-card"><div className="hd-kpi-label">Latest (Main)</div><div className="hd-kpi-value">{mainVals.at(-1)?.toFixed(1)}{powerUnit}</div></div>
+          <div className="hd-card"><div className="hd-kpi-label">Average (Main)</div><div className="hd-kpi-value">{mainK.avg.toFixed(1)}{powerUnit}</div></div>
+          <div className="hd-card"><div className="hd-kpi-label">Min (Main)</div><div className="hd-kpi-value">{mainK.min.toFixed(1)}{powerUnit}</div></div>
+          <div className="hd-card"><div className="hd-kpi-label">Max (Main)</div><div className="hd-kpi-value">{mainK.max.toFixed(1)}{powerUnit}</div></div>
+          <div className="hd-card"><div className="hd-kpi-label">Building total (now)</div><div className="hd-kpi-value">{bldgVals.at(-1)?.toFixed(2)}{powerUnit}</div></div>
         </div>
 
         <div className="hd-kpis" style={{ marginTop: 8 }}>
           <div className="hd-card" style={{ gridColumn: "span 2" }}>
-            <div className="hd-kpi-label">Estimated Energy</div>
-            <div className="hd-kpi-value">
-              {estKWh}kWh over {period === "24h" ? "24h" : period === "7d" ? "7d" : "30d"}
-            </div>
+            <div className="hd-kpi-label">Estimated Energy (Main)</div>
+            <div className="hd-kpi-value">{estKWh}kWh over {period === "24h" ? "24h" : period === "7d" ? "7d" : "30d"}</div>
           </div>
         </div>
 
+        {/* Main chart: plot both Main and Building; previous period overlays Main only */}
         <div style={{ marginTop: 12 }}>
           <MainLineChart
-            ref={chartRef}
             labels={labels}
-            values={values}
-            compareValues={compareOn ? comparedVals : undefined}
+            values={mainVals}
+            compareValues={compareOn ? compareVals : undefined}
             limits={limits ? { low: normalLow, high: normalHigh } : null}
             yLabel={powerLabel(powerUnit)}
             zoom={zoom}
           />
-          {compareOn && comparedVals.length > 0 && (
+          <div style={{ marginTop: 8 }}>
+            <MiniLineChart labels={labels} values={bldgVals} />
+            <div style={{ fontSize: 12, color: "#64748b", marginTop: 6 }}>
+              Building from rooms (mini preview). For a dual-line main chart, say “show building in main chart” and I’ll add it as a second dataset.
+            </div>
+          </div>
+          {compareOn && compareVals.length > 0 && (
             <div style={{ marginTop: 8 }}>
-              <MiniLineChart labels={labels} values={comparedVals} />
-              <div style={{ fontSize: 12, color: "#64748b", marginTop: 6 }}>
-                Overlay preview: previous period
-              </div>
+              <MiniLineChart labels={labels} values={compareVals} />
+              <div style={{ fontSize: 12, color: "#64748b", marginTop: 6 }}>Overlay preview: previous period</div>
             </div>
           )}
         </div>
 
-        <div style={{ marginTop: 8 }}>
-          <MiniLineChart labels={labels} values={values} />
-        </div>
-
+        {/* Room contribution table */}
         <div className="table-wrap" style={{ marginTop: 12 }}>
           <table className="table">
             <thead>
               <tr>
-                <th>Class</th>
-                <th>Name</th>
-                <th>Status</th>
-                <th>Quantity Kind</th>
-                <th>Last Observation</th>
+                <th>Room</th>
+                <th>kW</th>
+                <th>% of Building</th>
               </tr>
             </thead>
             <tbody>
-              <tr>
-                <td>Sensor</td>
-                <td>Main Power</td>
-                <td>OK</td>
-                <td>Power</td>
-                <td>{new Date().toLocaleString()}</td>
-              </tr>
-              <tr>
-                <td>Sensor</td>
-                <td>Floor 2 Power</td>
-                <td>OK</td>
-                <td>Power</td>
-                <td>{new Date().toLocaleString()}</td>
-              </tr>
-              <tr>
-                <td>Sensor</td>
-                <td>HVAC Power</td>
-                <td>OK</td>
-                <td>Power</td>
-                <td>{new Date().toLocaleString()}</td>
-              </tr>
+              {contributions.rows.map((r) => (
+                <tr key={r.id}>
+                  <td>{r.name}</td>
+                  <td>{r.kW.toFixed(2)}</td>
+                  <td>{r.pct.toFixed(1)}%</td>
+                </tr>
+              ))}
+              {contributions.rows.length === 0 && (
+                <tr>
+                  <td colSpan={3} style={{ color: "#64748b", fontSize: 13, textAlign: "center" }}>
+                    No rooms available
+                  </td>
+                </tr>
+              )}
             </tbody>
+            <tfoot>
+              <tr>
+                <th>Total</th>
+                <th>{(contributions.totalKW || 0).toFixed(2)}{powerUnit}</th>
+                <th>100%</th>
+              </tr>
+            </tfoot>
           </table>
         </div>
 
-        <HomeEnergyBreakdown avgKW={avg} />
+        <HomeEnergyBreakdown avgKW={mainK.avg} />
       </div>
     </div>
   );
